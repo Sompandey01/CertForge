@@ -1,0 +1,73 @@
+server {
+  listen 8000;
+  server_name _;
+
+  # Re-resolve the api every few seconds. A literal `proxy_pass http://api:8080`
+  # is resolved ONCE at startup, which breaks as soon as ECS tasks or pods get new IPs.
+  resolver ${DNS_RESOLVER} valid=10s ipv6=off;
+  root /usr/share/nginx/html;
+  index index.html;
+
+  # ---------------------------------------------------------------------
+  # Content Security Policy.
+  #
+  # script-src is 'self' with NO unsafe-inline: every script in this app is an
+  # external file, including the vendored Three.js build. That is the single
+  # biggest security difference from the old single-file version, which had to
+  # allow inline script and therefore had a much weaker CSP.
+  #
+  # connect-src is 'self' only, because the browser never talks to a model
+  # provider directly — the tutor service does that server-side.
+  # ---------------------------------------------------------------------
+  add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
+  add_header X-Content-Type-Options "nosniff" always;
+  add_header X-Frame-Options "DENY" always;
+  add_header Referrer-Policy "no-referrer" always;
+  add_header Permissions-Policy "geolocation=(), microphone=(), camera=()" always;
+
+  gzip on;
+  gzip_types text/css application/javascript application/json image/svg+xml;
+  gzip_min_length 1024;
+
+  # Same-origin API. This is why there is no CORS anywhere in the codebase and
+  # why connect-src can stay at 'self'.
+  location /api/ {
+    set $api_upstream "${API_HOST}:${API_PORT}";
+    proxy_pass http://$api_upstream;
+    proxy_http_version 1.1;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
+    # Server-sent events: buffering off, long read timeout, no chunk rewriting.
+    # Without these three lines the tutor appears to hang and then dump its
+    # whole answer at once.
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 300s;
+    chunked_transfer_encoding on;
+  }
+
+  # NOTE: never use add_header inside a location below. nginx discards ALL
+  # server-level add_header directives (the CSP!) in any location that has one.
+  # `expires` sets Cache-Control without that side effect.
+  # web/test/nginx-headers.test.js fails if someone reintroduces it.
+  location /healthz { default_type text/plain; return 200 "ok\n"; }
+
+  # Readiness for load balancers: proxied to the api, which checks the database. /healthz
+  # above only proves nginx is alive; this proves the whole path works.
+  location = /readyz {
+    set $api_ready_upstream "${API_HOST}:${API_PORT}";
+    proxy_pass http://$api_ready_upstream/readyz;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+  }
+
+  # Hashed asset names are not used, so cache conservatively and let the HTML
+  # revalidate. Correctness beats a few hundred milliseconds here.
+  location ~* \.(js|css)$ { expires 1h; }
+  location = /index.html { expires -1; }
+
+  location / { try_files $uri $uri/ /index.html; }
+}

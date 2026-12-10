@@ -1,0 +1,7 @@
+{
+  "name": "certforge-web-vendor",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pins the one third-party script (Three.js r128 == npm 0.128.0) so its integrity hash lives in a lockfile instead of being fetched from a CDN at build time.",
+  "dependencies": { "three": "0.128.0" }
+}

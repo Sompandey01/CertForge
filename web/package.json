@@ -1,0 +1,7 @@
+{
+  "name": "certforge-web",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Static frontend. No build step and no dependencies — this manifest exists so Node treats the ES modules as modules when running the tests."
+}
