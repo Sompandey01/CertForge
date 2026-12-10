@@ -1,0 +1,149 @@
+# =====================================================================
+#  Certforge — service topology
+#
+#    docker compose up -d      the tutor uses Groq's free tier by default (set GROQ_API_KEY in .env)
+#
+#  Three application containers: web (nginx) -> api -> tutor.
+#  Only `web` publishes a port. Everything else is reachable solely on the
+#  internal bridge network.
+# =====================================================================
+
+name: certforge
+
+x-service-defaults: &defaults
+  restart: unless-stopped
+  networks: [edge]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+services:
+
+  # ------------------------------------------------------------ data
+  postgres:
+    <<: *defaults
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-certforge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-certforge}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-certforge} -d ${POSTGRES_DB:-certforge}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 20s
+
+  redis:
+    <<: *defaults
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # One-shot, idempotent. Uses the DATABASE ADMIN login to create the app's login and
+  # the schema it owns, then exits. This is the only thing that ever holds the admin
+  # password; the api itself never does. It is the api image with a different command:
+  # the same code path runs as an ECS task / Kubernetes Job / EC2 step on AWS.
+  db-bootstrap:
+    build: ./services/api
+    command: ["node", "src/bootstrap.js"]
+    networks: [edge]
+    restart: "no"
+    environment:
+      PGHOST: postgres
+      PGDATABASE: ${POSTGRES_DB:-certforge}
+      PGUSER: certforge_app                       # the app login to create...
+      PGPASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD in .env}
+      DB_ADMIN_USER: ${POSTGRES_USER:-certforge}  # ...using the admin
+      DB_ADMIN_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  # ------------------------------------------------------------ application
+  # Accounts, bundled content, learner progress and the tutor gateway, in one process.
+  # It brings its own tables up to date at startup (src/migrate.js), as the app login.
+  api:
+    <<: *defaults
+    build: ./services/api
+    environment:
+      PORT: 8080
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: ${POSTGRES_DB:-certforge}
+      PGUSER: certforge_app
+      PGPASSWORD: ${APP_DB_PASSWORD}
+      PGSSLMODE: disable        # AWS: require, or verify-full (the RDS CA bundle is in the image)
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      INTERNAL_KEY: ${INTERNAL_KEY}
+      TOKEN_TTL: ${TOKEN_TTL:-30d}
+      REDIS_URL: redis://redis:6379
+      TUTOR_URL: http://tutor:8083
+      TRUST_PROXY: 1            # AWS behind an ALB: 2
+    depends_on:
+      db-bootstrap: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    healthcheck:
+      # /healthz = process up. (/readyz also checks the database.)
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/readyz"]
+      interval: 10s
+      timeout: 4s
+      retries: 12
+      start_period: 30s
+
+  tutor:
+    <<: *defaults
+    build: ./services/tutor
+    environment:
+      PORT: 8083
+      INTERNAL_KEY: ${INTERNAL_KEY}
+      TUTOR_PROVIDER: ${TUTOR_PROVIDER:-groq}   # groq (free tier, default) | custom (any OpenAI-compatible API)
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-}         # empty = openai/gpt-oss-20b
+      GROQ_BASE_URL: ${GROQ_BASE_URL:-}   # empty = Groq; set only for tests
+      LLM_BASE_URL: ${LLM_BASE_URL:-}     # TUTOR_PROVIDER=custom: any OpenAI-compatible provider
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      TUTOR_TIMEOUT_MS: ${TUTOR_TIMEOUT_MS:-120000}
+      REDIS_URL: redis://redis:6379
+    # Lets the tutor reach a model server running on the host (a local Ollama through
+    # TUTOR_PROVIDER=custom, or CI's fake model). Docker Desktop provides this name itself.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      redis: { condition: service_healthy }
+    healthcheck:
+      # /healthz, not /readyz: the tutor is "up" even when no model is pulled.
+      # A missing model is reported in the UI rather than crash-looping the container.
+      test: ["CMD", "curl", "-fsS", "http://localhost:8083/healthz"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+
+  web:
+    <<: *defaults
+    build: ./web
+    environment:
+      API_HOST: api              # AWS: the api's Service Connect / Kubernetes Service name
+      API_PORT: 8080
+    ports:
+      - "${WEB_PORT:-8000}:8000"
+    depends_on:
+      api: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8000/healthz"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+
+networks:
+  edge:
+    driver: bridge
+
+volumes:
+  pgdata:
